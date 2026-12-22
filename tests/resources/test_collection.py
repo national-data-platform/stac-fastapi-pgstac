@@ -144,7 +144,113 @@ async def test_patch_collection_operations(app_client, load_test_collection: Col
     assert resp.status_code == 200
 
     get_coll = Collection.model_validate(resp.json())
+
     assert get_coll.description == "Patched description"
+
+
+async def test_create_collection_parent_ids_rejected(app_client, load_test_data):
+    """parent_ids is managed by the catalogs extension; reject on create (#484)"""
+    in_json = load_test_data("test_collection.json")
+    in_json["parent_ids"] = ["some-catalog"]
+
+    resp = await app_client.post("/collections", json=in_json)
+    assert resp.status_code == 400
+
+
+async def test_update_collection_parent_ids_rejected(app_client, load_test_collection):
+    """parent_ids is managed by the catalogs extension; reject on update (#484)"""
+    in_coll = dict(load_test_collection)
+    in_coll["parent_ids"] = ["some-catalog"]
+
+    resp = await app_client.put(f"/collections/{in_coll['id']}", json=in_coll)
+    assert resp.status_code == 400
+
+
+async def test_patch_collection_parent_ids_ignored(app_client, load_test_collection):
+    """PATCH attempts on parent_ids are dropped, not stored (#484)"""
+    collection_id = load_test_collection["id"]
+
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json=[{"op": "add", "path": "/parent_ids", "value": ["forged-catalog"]}],
+    )
+    assert resp.status_code == 200
+
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json={"id": collection_id, "parent_ids": ["forged-catalog"]},
+    )
+    assert resp.status_code == 200
+
+    resp = await app_client.get(f"/collections/{collection_id}")
+    assert resp.status_code == 200
+    assert "forged-catalog" not in resp.json().get("parent_ids", [])
+
+
+async def test_update_collection_mismatched_id(
+    app_client, load_test_collection: Collection
+):
+    """Test updating a collection rejects mismatched path and body IDs."""
+    resp = await app_client.put(
+        "/collections/other-collection", json=load_test_collection
+    )
+    assert resp.status_code == 400
+
+
+async def test_patch_collection_invalid_id(app_client, load_test_collection: Collection):
+    """Test patching a collection rejects ID mismatches, missing IDs, and invalid chars."""
+    collection_id = load_test_collection["id"]
+
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json=[{"op": "replace", "path": "/id", "value": "other-collection"}],
+    )
+    assert resp.status_code == 400
+
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json={"id": f"{collection_id}/bad"},
+    )
+    assert resp.status_code == 400
+
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json=[{"op": "remove", "path": "/id"}],
+    )
+    assert resp.status_code == 400
+
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json={"id": None},
+    )
+    assert resp.status_code == 400
+
+
+async def test_patch_collection_invalid_document(
+    app_client, load_test_collection: Collection
+):
+    """Test patching a collection rejects a spec-invalid merged document."""
+    collection_id = load_test_collection["id"]
+
+    # Removing a required field must not be stored (#482)
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json=[{"op": "remove", "path": "/extent"}],
+    )
+    assert resp.status_code == 422
+
+    # Same through the PartialCollection (merge) dialect
+    resp = await app_client.patch(
+        f"/collections/{collection_id}",
+        json={"license": None},
+    )
+    assert resp.status_code == 422
+
+    # The collection is untouched and still served
+    resp = await app_client.get(f"/collections/{collection_id}")
+    assert resp.status_code == 200
+    get_coll = Collection.model_validate(resp.json())
+    assert get_coll.extent is not None
 
 
 async def test_nocollections(
@@ -513,6 +619,7 @@ async def test_get_collections_search_pagination(
     pgstac_version = res.json()["pgstac"]["pgstac_version"]
     if tuple(map(int, pgstac_version.split("."))) < (0, 9, 2):
         pytest.skip("Need PgSTAC > 0.9.2")
+    v10 = tuple(map(int, pgstac_version.split("."))) >= (0, 10, 0)
 
     resp = await app_client.get("/collections")
     assert resp.json()["numberReturned"] == 2
@@ -572,7 +679,7 @@ async def test_get_collections_search_pagination(
     assert {"root", "self"} == {link["rel"] for link in links}
 
     ###################
-    # offset=3, because there are 2 collections, we should not have `next` or `prev` links
+    # offset=3, past the end of the 2 collections, so there is no `next` link
     resp = await app_client.get(
         "/collections",
         params={"offset": 3},
@@ -580,8 +687,10 @@ async def test_get_collections_search_pagination(
     cols = resp.json()["collections"]
     links = resp.json()["links"]
     assert len(cols) == 0
-    assert len(links) == 2
-    assert {"root", "self"} == {link["rel"] for link in links}
+    # pgstac>=0.10 adds a `previous` link whenever offset > 0
+    assert {"root", "self"} | ({"previous"} if v10 else set()) == {
+        link["rel"] for link in links
+    }
 
     ###################
     # offset=3,limit=1
@@ -595,7 +704,8 @@ async def test_get_collections_search_pagination(
     assert len(links) == 3
     assert {"root", "self", "previous"} == {link["rel"] for link in links}
     prev_link = list(filter(lambda link: link["rel"] == "previous", links))[0]
-    assert prev_link["href"].endswith("?limit=1&offset=2")
+    # pgstac>=0.10 steps prev back to the last page that holds a row
+    assert prev_link["href"].endswith("?limit=1&offset=1" if v10 else "?limit=1&offset=2")
 
     ###################
     # limit=2, offset=3, there should not be a next link
@@ -609,7 +719,7 @@ async def test_get_collections_search_pagination(
     assert len(links) == 3
     assert {"root", "self", "previous"} == {link["rel"] for link in links}
     prev_link = list(filter(lambda link: link["rel"] == "previous", links))[0]
-    assert prev_link["href"].endswith("?limit=2&offset=1")
+    assert prev_link["href"].endswith("?limit=2" if v10 else "?limit=2&offset=1")
 
     ###################
     # offset=1,limit=1 should have a `previous` link
@@ -624,7 +734,7 @@ async def test_get_collections_search_pagination(
     assert len(links) == 3
     assert {"root", "self", "previous"} == {link["rel"] for link in links}
     prev_link = list(filter(lambda link: link["rel"] == "previous", links))[0]
-    assert "offset" in prev_link["href"]
+    assert "offset" not in prev_link["href"]
 
     ###################
     # offset=0, should not have next/previous link
@@ -639,7 +749,6 @@ async def test_get_collections_search_pagination(
     assert {"root", "self"} == {link["rel"] for link in links}
 
 
-@pytest.mark.xfail(strict=False)
 @pytest.mark.asyncio
 async def test_get_collections_search_offset_1(
     app_client, load_test_collection, load_test2_collection
@@ -648,8 +757,9 @@ async def test_get_collections_search_offset_1(
     pgstac_version = res.json()["pgstac"]["pgstac_version"]
     if tuple(map(int, pgstac_version.split("."))) < (0, 9, 2):
         pytest.skip("Need PgSTAC > 0.9.2")
+    if tuple(map(int, pgstac_version.split("."))) < (0, 10, 0):
+        pytest.xfail("pgstac<0.10 doesn't return a `prev` link when limit is not set")
 
-    # BUG: pgstac doesn't return a `prev` link when limit is not set
     # offset=1, should have a `previous` link
     resp = await app_client.get(
         "/collections",

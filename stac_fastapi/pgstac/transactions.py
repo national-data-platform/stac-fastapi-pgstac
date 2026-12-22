@@ -9,8 +9,10 @@ import jsonpatch
 from buildpg import render
 from fastapi import HTTPException, Request
 from json_merge_patch import merge
+from pydantic import ValidationError
 from stac_fastapi.extensions.bulk_transactions import (
     AsyncBaseBulkTransactionsClient,
+    BulkTransaction,
     BulkTransactionMethod,
     Items,
 )
@@ -27,7 +29,7 @@ from stac_pydantic.extensions import validate_extensions
 from starlette.responses import JSONResponse, Response
 
 from stac_fastapi.pgstac.config import Settings
-from stac_fastapi.pgstac.db import dbfunc
+from stac_fastapi.pgstac.db import PARENT_IDS, dbfunc
 from stac_fastapi.pgstac.models.links import CollectionLinks, ItemLinks
 
 logger = logging.getLogger("uvicorn")
@@ -35,7 +37,13 @@ logger.setLevel(logging.INFO)
 
 
 class ClientValidateMixIn:
-    def _validate_id(self, id: str, settings: Settings):
+    def _validate_id(self, id: Any, settings: Settings):
+        if not isinstance(id, str) or not id:
+            raise HTTPException(
+                status_code=400,
+                detail="ID must be a non-empty string.",
+            )
+
         invalid_chars = settings.invalid_id_chars
         id_regex = "[" + "".join(re.escape(char) for char in invalid_chars) + "]"
 
@@ -72,9 +80,24 @@ class ClientValidateMixIn:
                 detail=f"STAC Extensions failed validation: {err!s}",
             ) from err
 
-    def _validate_collection(self, request: Request, collection: stac_types.Collection):
-        self._validate_id(collection["id"], request.app.state.settings)
+    def _validate_collection(
+        self,
+        request: Request,
+        collection: stac_types.Collection,
+        expected_collection_id: str | None = None,
+    ):
+        body_collection_id = collection.get("id")
+        self._validate_id(body_collection_id, request.app.state.settings)
         self._validate_extensions(collection, request.app.state.settings)
+
+        if (
+            expected_collection_id is not None
+            and expected_collection_id != body_collection_id
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Collection ID from path parameter ({expected_collection_id}) does not match Collection ID from Collection ({body_collection_id})",
+            )
 
     def _validate_item(
         self,
@@ -84,6 +107,9 @@ class ClientValidateMixIn:
         expected_item_id: str | None = None,
     ) -> None:
         """Validate item."""
+        # pgstac owns this key; pgstac<0.10 would store a submitted one
+        cast(dict[str, Any], item).pop("pgstac:base_item", None)
+
         body_collection_id = item.get("collection")
         body_item_id = item.get("id")
 
@@ -194,6 +220,13 @@ class TransactionsClient(AsyncBaseTransactionsClient, ClientValidateMixIn):
         """Create collection."""
         collection_dict = cast(stac_types.Collection, collection.model_dump(mode="json"))
 
+        if PARENT_IDS in collection_dict:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot modify parent_ids through the collections endpoint. "
+                "parent_ids is managed by the catalogs extension.",
+            )
+
         self._validate_collection(request, collection_dict)
 
         async with request.app.state.get_connection(request, "w") as conn:
@@ -209,12 +242,31 @@ class TransactionsClient(AsyncBaseTransactionsClient, ClientValidateMixIn):
         self,
         collection: Collection,
         request: Request,
+        collection_id: str | None = None,
         **kwargs,
     ) -> stac_types.Collection:
         """Update collection."""
         collection_dict = cast(stac_types.Collection, collection.model_dump(mode="json"))
 
-        self._validate_collection(request, collection_dict)
+        if PARENT_IDS in collection_dict:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot modify parent_ids through the collections endpoint. "
+                "parent_ids is managed by the catalogs extension.",
+            )
+
+        self._validate_collection(request, collection_dict, collection_id)
+
+        # parent_ids is managed by the catalogs extension; a full replace must
+        # not silently wipe stored memberships
+        async with request.app.state.get_connection(request, "r") as conn:
+            q, p = render(
+                "SELECT * FROM get_collection(:id::text);",
+                id=collection_id or collection_dict.get("id"),
+            )
+            existing = await conn.fetchval(q, *p)
+        if existing and existing.get(PARENT_IDS) is not None:
+            cast(dict[str, Any], collection_dict)[PARENT_IDS] = existing[PARENT_IDS]
 
         async with request.app.state.get_connection(request, "w") as conn:
             await dbfunc(conn, "update_collection", dict(collection_dict))
@@ -341,6 +393,22 @@ class TransactionsClient(AsyncBaseTransactionsClient, ClientValidateMixIn):
                 "Patch must be a list of PatchOperations or a PartialCollection."
             )
 
+        # parent_ids is managed by the catalogs extension; ignore patch attempts
+        if PARENT_IDS in existing:
+            cast(dict[str, Any], col)[PARENT_IDS] = existing.get(PARENT_IDS)
+        else:
+            cast(dict[str, Any], col).pop(PARENT_IDS, None)
+
+        self._validate_collection(request, col, collection_id)
+
+        # The patch body is unconstrained, so the merged document must be
+        # re-validated — a patch can otherwise remove required fields like
+        # `extent` and store a spec-invalid collection (#482)
+        try:
+            Collection.model_validate(col)
+        except ValidationError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
+
         async with request.app.state.get_connection(request, "w") as conn:
             await dbfunc(conn, "update_collection", col)
 
@@ -355,23 +423,45 @@ class TransactionsClient(AsyncBaseTransactionsClient, ClientValidateMixIn):
 class BulkTransactionsClient(AsyncBaseBulkTransactionsClient, ClientValidateMixIn):
     """Postgres bulk transactions."""
 
-    async def bulk_item_insert(self, items: Items, request: Request, **kwargs) -> str:  # type: ignore [override]
+    async def bulk_item_insert(
+        self, items: Items, **kwargs: Any
+    ) -> BulkTransaction | Response:
         """Bulk item insertion using pgstac."""
+        request = kwargs.get("request")
+        if not request:
+            raise ValueError("request is required")
+
         collection_id = request.path_params["collection_id"]
 
-        for item_id, item in items.items.items():
-            self._validate_item(request, item, collection_id, item_id)
-            item["collection"] = collection_id
+        received_count = len(items.items)
+        successful_items: dict[str, Any] = {}
+        failed_items: dict[str, dict[str, Any]] = {}
+        skipped_items: dict[str, Any] = {}
 
-        items_to_insert = list(items.items.values())
+        for item_id, item in items.items.items():
+            try:
+                self._validate_item(request, item, collection_id, item_id)
+                item["collection"] = collection_id
+                successful_items[item_id] = item
+            except HTTPException as e:
+                failed_items[item_id] = {"id": item_id, "msg": e.detail}
+            except Exception as e:
+                failed_items[item_id] = {"id": item_id, "msg": str(e)}
 
         async with request.app.state.get_connection(request, "w") as conn:
-            if items.method == BulkTransactionMethod.INSERT:
-                method_verb = "added"
-                await dbfunc(conn, "create_items", items_to_insert)
-            elif items.method == BulkTransactionMethod.UPSERT:
-                method_verb = "upserted"
-                await dbfunc(conn, "upsert_items", items_to_insert)
+            if successful_items:
+                items_to_insert = list(successful_items.values())
+                if items.method == BulkTransactionMethod.INSERT:
+                    await dbfunc(conn, "create_items", items_to_insert)
+                elif items.method == BulkTransactionMethod.UPSERT:
+                    await dbfunc(conn, "upsert_items", items_to_insert)
 
-        return_msg = f"Successfully {method_verb} {len(items_to_insert)} items."
-        return return_msg
+        return cast(
+            BulkTransaction,
+            {
+                "received": received_count,
+                "success": len(successful_items),
+                "skipped": len(skipped_items),
+                "errors": list(failed_items.values()) if failed_items else [],
+            },
+        )

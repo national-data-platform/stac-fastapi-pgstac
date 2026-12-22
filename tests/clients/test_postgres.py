@@ -5,7 +5,7 @@ from copy import deepcopy
 from typing import Callable, Literal
 
 import pytest
-from fastapi import Request
+from fastapi import FastAPI, Request
 from pydantic import ValidationError
 from stac_pydantic import Collection, Item
 
@@ -346,7 +346,11 @@ async def test_create_bulk_items(
         json=payload,
     )
     assert resp.status_code == 200
-    assert resp.text == '"Successfully added 2 items."'
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 2
+    assert data["skipped"] == 0
+    assert data["errors"] == []
 
     for item_id in items.keys():
         resp = await app_client.get(f"/collections/{coll['id']}/items/{item_id}")
@@ -372,7 +376,11 @@ async def test_create_bulk_items_already_exist_insert(
         json=payload,
     )
     assert resp.status_code == 200
-    assert resp.text == '"Successfully added 2 items."'
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 2
+    assert data["skipped"] == 0
+    assert data["errors"] == []
 
     for item_id in items.keys():
         resp = await app_client.get(f"/collections/{coll['id']}/items/{item_id}")
@@ -406,7 +414,11 @@ async def test_create_bulk_items_already_exist_upsert(
         json=payload,
     )
     assert resp.status_code == 200
-    assert resp.text == '"Successfully added 2 items."'
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 2
+    assert data["skipped"] == 0
+    assert data["errors"] == []
 
     for item_id in items.keys():
         resp = await app_client.get(f"/collections/{coll['id']}/items/{item_id}")
@@ -420,7 +432,11 @@ async def test_create_bulk_items_already_exist_upsert(
         json=payload,
     )
     assert resp.status_code == 200
-    assert resp.text == '"Successfully upserted 2 items."'
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 2
+    assert data["skipped"] == 0
+    assert data["errors"] == []
 
 
 async def test_create_bulk_items_omit_collection(
@@ -444,7 +460,11 @@ async def test_create_bulk_items_omit_collection(
         json=payload,
     )
     assert resp.status_code == 200
-    assert resp.text == '"Successfully added 2 items."'
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 2
+    assert data["skipped"] == 0
+    assert data["errors"] == []
 
     for item_id in items.keys():
         resp = await app_client.get(f"/collections/{coll['id']}/items/{item_id}")
@@ -458,7 +478,11 @@ async def test_create_bulk_items_omit_collection(
         json=payload,
     )
     assert resp.status_code == 200
-    assert resp.text == '"Successfully upserted 2 items."'
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 2
+    assert data["skipped"] == 0
+    assert data["errors"] == []
 
 
 async def test_create_bulk_items_collection_mismatch(
@@ -480,10 +504,14 @@ async def test_create_bulk_items_collection_mismatch(
         f"/collections/{coll['id']}/bulk_items",
         json=payload,
     )
-    assert resp.status_code == 400
-    assert (
-        resp.json()["detail"]
-        == "Collection ID from path parameter (test-collection) does not match Collection ID from Item (wrong-collection)"
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 0
+    assert data["skipped"] == 0
+    assert len(data["errors"]) == 2
+    assert all(
+        "Collection ID from path parameter" in err["msg"] for err in data["errors"]
     )
 
 
@@ -506,11 +534,14 @@ async def test_create_bulk_items_id_mismatch(
         f"/collections/{coll['id']}/bulk_items",
         json=payload,
     )
-    assert resp.status_code == 400
-    assert (
-        resp.json()["detail"]
-        == "Collection ID from path parameter (test-collection) does not match Collection ID from Item (wrong-collection)"
-    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["received"] == 2
+    assert data["success"] == 0
+    assert data["skipped"] == 0
+    assert len(data["errors"]) == 2
+    # Errors should contain both collection mismatch and id mismatch errors
+    assert all("msg" in err for err in data["errors"])
 
 
 # TODO since right now puts implement upsert
@@ -558,6 +589,79 @@ async def test_db_setup_fails_without_env_vars(api_client):
     except ValidationError:
         await close_db_connection(api_client.app)
         pytest.raises(ValidationError)
+
+
+def _settings_with_placeholder_password(database) -> PostgresSettings:
+    """Settings whose `PGPASSWORD` is a wrong placeholder, so connecting only
+    succeeds if the `password` in `pool_kwargs` takes precedence."""
+    settings = PostgresSettings(
+        pguser=database.user,
+        pgpassword="placeholder",
+        pghost=database.host,
+        pgport=database.port,
+        pgdatabase=database.dbname,
+        _env_file=None,
+    )
+    assert database.password not in settings.connection_string
+    return settings
+
+
+async def test_db_setup_with_password_callable(database):
+    """Test that a `password` callable in `pool_kwargs` is used for each new
+    connection of both pools (e.g. AWS RDS IAM auth tokens)."""
+    settings = _settings_with_placeholder_password(database)
+    calls = 0
+
+    async def get_password() -> str:
+        nonlocal calls
+        calls += 1
+        return database.password
+
+    app = FastAPI()
+    await connect_to_db(
+        app,
+        postgres_settings=settings,
+        add_write_connection_pool=True,
+        pool_kwargs={"password": get_password, "min_size": 2, "max_size": 2},
+    )
+    try:
+        # 2 connections opened per pool, each asking for a password
+        assert calls == 4
+        for pool in (app.state.readpool, app.state.writepool):
+            async with pool.acquire() as conn:
+                assert await conn.fetchval("SELECT 1") == 1
+    finally:
+        await close_db_connection(app)
+
+
+async def test_db_setup_with_write_pool_kwargs(database):
+    """Test that `write_pool_kwargs` overrides `pool_kwargs` for the write pool."""
+    settings = _settings_with_placeholder_password(database)
+    calls = {"r": 0, "w": 0}
+
+    def password_for(pool: Literal["r", "w"]) -> Callable[[], str]:
+        def get_password() -> str:
+            calls[pool] += 1
+            return database.password
+
+        return get_password
+
+    app = FastAPI()
+    await connect_to_db(
+        app,
+        postgres_settings=settings,
+        add_write_connection_pool=True,
+        pool_kwargs={"password": password_for("r"), "min_size": 1, "max_size": 1},
+        write_pool_kwargs={
+            "password": password_for("w"),
+            "min_size": 3,
+            "max_size": 3,
+        },
+    )
+    try:
+        assert calls == {"r": 1, "w": 3}
+    finally:
+        await close_db_connection(app)
 
 
 @asynccontextmanager
